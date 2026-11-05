@@ -242,7 +242,7 @@ class MasterthermCLIShell:
         )
 
 
-def get_arguments(argv: list[str]) -> argparse.Namespace:
+def get_arguments(argv: list[str] | None) -> argparse.Namespace:
     """Read the Arguments passed in."""
     # formatter_class=argparse.MetavarTypeHelpFormatter,
     parser = argparse.ArgumentParser(
@@ -284,7 +284,7 @@ def get_arguments(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str]) -> str | int | None:
+def main(argv: list[str] | None = None) -> str | int | None:
     """Mastertherm Connect CLI."""
     _LOGGER.setLevel(logging.INFO)
     _LOGGER.addHandler(logging.StreamHandler(sys.stdout))
@@ -314,4 +314,4 @@ def main(argv: list[str]) -> str | int | None:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())
