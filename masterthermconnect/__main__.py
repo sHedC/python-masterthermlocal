@@ -1,317 +1,247 @@
 """Main Program, for Testing Mainly."""
 
-import argparse
 import asyncio
 import configparser
 import logging
+import shlex
 import sys
+from collections.abc import Awaitable
+from dataclasses import dataclass, field
+from typing import Any, TypeVar
 
+import click
 from aiohttp import ClientSession, ClientTimeout
 
 from masterthermconnect import MasterthermController, __version__
 from masterthermconnect.modbus import MasterthermModbus
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 
-class MasterthermCLIShell:
-    """Mastertherm Connect CLI Shell."""
+@dataclass
+class AppState:
+    """State shared by every command."""
 
-    def __init__(self) -> None:
-        """Initialise the Mastertherm Connect CLI Shell."""
-        self._config_file: str = "masterthermconnect.cfg"
-        self._controller: MasterthermController = MasterthermController()
-        self._configured = False
+    config_file: str = "masterthermconnect.cfg"
+    password: str | None = None
+    loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.new_event_loop)
+    controller: MasterthermController = field(default_factory=MasterthermController)
+    session: ClientSession | None = None
 
-        self._api_configured: bool = False
-        self._api_connected: bool = False
-        self._local_configured: bool = False
-        self._local_connected: bool = False
+    api_version: str | None = None
+    username: str | None = None
+    local_ip: str | None = None
+    hp_type: str | None = None
+    api_configured: bool = False
+    local_configured: bool = False
 
-        self._api_version: str | None = None
-        self._username: str | None = None
-        self._password: str | None = None
-        self._local_ip: str | None = None
-        self._hp_type: str | None = None
+    def run(self, coro: Awaitable[T]) -> T:
+        """Run a coroutine on the shared loop."""
+        return self.loop.run_until_complete(coro)
 
-    def _input(self, message: str, answers_allowed: list[str]) -> str:
-        """As for input, make sure the answer is valid."""
-        answer: str = input(message)
-        while not answers_allowed or answer.lower() not in answers_allowed:
-            answer = input(message)
-
-        return answer.lower()
-
-    async def get_command(
-        self, login_user: str, login_pass: str, args: list[str]
-    ) -> int:
-        """Get Command to get data/ registry/ devices."""
-        modbus = MasterthermModbus("172.16.46.100", "mt_0")
-        await modbus.connect()
-
-        result = await modbus.get_registers(1)
-        _LOGGER.warning("Result: %s", result)
-
-        modbus.close()
-        return 0
-
-    async def load_config(self) -> int:
-        """Load configuration from a file."""
-        config = configparser.ConfigParser()
-        config.read(self._config_file)
-
-        # Check if there is a setup to load, if not, return -1
-        if "SETUP" not in config:
-            _LOGGER.error("Configuration not set, please use config to setup.")
-            return -1
-
-        self._api_configured = config.getboolean(
-            "SETUP", "Api_Configure", fallback=False
-        )
-        self._local_configured = config.getboolean(
+    def load(self) -> bool:
+        """Load config file; return False if there isn't one."""
+        cfg = configparser.ConfigParser()
+        cfg.read(self.config_file)
+        if "SETUP" not in cfg:
+            return False
+        self.api_configured = cfg.getboolean("SETUP", "Api_Configure", fallback=False)
+        self.local_configured = cfg.getboolean(
             "SETUP", "Local_Configure", fallback=False
         )
+        if self.api_configured:
+            self.api_version = cfg.get("API", "api_version", fallback=None)
+            self.username = cfg.get("API", "username", fallback=None)
+            self.hp_type = cfg.get("API", "hp_type", fallback=None)
+        if self.local_configured:
+            self.local_ip = cfg.get("LOCAL", "local_ip", fallback=None)
+            self.hp_type = cfg.get("LOCAL", "hp_type", fallback=self.hp_type)
+        return True
 
-        # Load the API configuration if configured
-        if self._api_configured:
-            self._api_version = config.get("API", "api_version", fallback=None)
-            self._username = config.get("API", "username", fallback=None)
-            self._hp_type = config.get("API", "hp_type", fallback=None)
+    def save(self) -> None:
+        """Save the current configuration to the config file."""
+        cfg = configparser.ConfigParser()
+        cfg["SETUP"] = {
+            "configured": "true",
+            "Api_Configure": str(self.api_configured),
+            "Local_Configure": str(self.local_configured),
+        }
+        if self.api_configured:
+            cfg["API"] = {
+                "api_version": str(self.api_version),
+                "username": str(self.username),
+                "hp_type": str(self.hp_type),
+            }
+        if self.local_configured:
+            cfg["LOCAL"] = {
+                "local_ip": str(self.local_ip),
+                "hp_type": str(self.hp_type),
+            }
+        with open(self.config_file, "w") as fh:
+            cfg.write(fh)
 
-        # Load the local configuration if configured
-        if self._local_configured:
-            self._local_ip = config.get("LOCAL", "local_ip", fallback=None)
-            self._hp_type = config.get("LOCAL", "hp_type", fallback=None)
+    async def close(self) -> None:
+        """Close the client API session."""
+        if self.session:
+            await self.session.close()
 
-        # If Password is not passed, ask for it.
-        if self._password is None:
-            self._password = input("Enter your login password: ")
 
-        return 0
+pass_state = click.make_pass_decorator(AppState)
 
-    async def configure(self, args: list[str] = []) -> None:
-        """Configure the Mastertherm Connect CLI Shell."""
-        if (
-            self._configured
-            and input(
-                "Already configured. Do you wish to re-configure? (y/n): "
-            ).lower()
-            != "y"
-        ):
-            _LOGGER.info("Configuration skipped.")
-        else:
-            _LOGGER.info("Configuring Mastertherm Connect CLI Shell.")
 
-            # Ask if we want to configure the online API
-            if (
-                self._input(
-                    "Do you wish to configure the online API? (y/n): ", ["y", "n"]
-                )
-                == "y"
-            ):
-                self._api_configured = True
-
-                if (
-                    self._input(
-                        "Which version of the App do you use?\n"
-                        "  1. MasterTherm App, mastertherm.vip-it.cz (< 2022)\n"
-                        "  2. MasterTherm Touch App, mastertherm.online (> 2022)\n"
-                        "  Enter 1 or 2: ",
-                        ["1", "2"],
-                    )
-                    == "1"
-                ):
-                    self._api_version = "v1"
-                else:
-                    self._api_version = "v2"
-
-                self._username = input("Enter your login username: ")
-                self._password = input("Enter your login password: ")
-
-                #   TODO: Setup and Connect API, get the HP Type:
-                await self._controller.enable_api(
-                    self._username,
-                    self._password,
-                    ClientSession(timeout=ClientTimeout(total=10)),
-                    api_version=self._api_version,
-                )
-                await self._controller.connect()
-
-            # Ask for Local IP.
-            if (
-                self._input("Do you wish to configure a local IP? (y/n): ", ["y", "n"])
-                == "y"
-            ):
-                self._local_configured = True
-                self._local_ip = input("Enter the local IP address of your heat pump: ")
-                if self._hp_type is None:
-                    hp_type = self._input(
-                        "The HP Controller type can be found in the App under Info: \n"
-                        "  1. Controller: pco5, Exp: 0\n"
-                        "  2. Controller uPC, Exp: 0\n"
-                        "  Select 1 or 2: ",
-                        ["1", "2"],
-                    )
-                    self._hp_type = "pco5_0" if hp_type == "1" else "uPC_0"
-
-            # Ask to save configuration
-            if (
-                self._input(
-                    "Do you wish to save the configuration? (y/n): ", ["y", "n"]
-                )
-                == "y"
-            ):
-                # Here we would save the configuration to a file or database
-                config = configparser.ConfigParser()
-
-                config.add_section("SETUP")
-                config.set("SETUP", "configured", "true")
-                config.set("SETUP", "Api_Configure", str(self._api_configured))
-                config.set("SETUP", "Local_Configure", str(self._local_configured))
-
-                if self._api_configured:
-                    config.add_section("API")
-                    config.set("API", "api_version", self._api_version)
-                    config.set("API", "username", self._username)
-                    config.set("API", "hp_type", self._hp_type)
-
-                if self._local_configured:
-                    config.add_section("LOCAL")
-                    config.set("LOCAL", "local_ip", self._local_ip)
-                    config.set("LOCAL", "hp_type", self._hp_type)
-
-                with open(self._config_file, "w") as configfile:
-                    config.write(configfile)
-
-                _LOGGER.info("Configuration saved.")
-
-            self._configured = True
-            _LOGGER.info("Configuration complete.")
-
-    async def process_command(self, command: str, args: list[str]) -> int:
-        """Process a command entered in the shell."""
-        # Configure local IP, Login URL, User, Password, HP Type
-        # maybe config then a question/ answer, config save and config load?
-
-        match command:
-            case "config":
-                await self.configure(args)
-            case "get":
-                if self._configured:
-                    _LOGGER.info("Config command not implemented yet.")
-                else:
-                    _LOGGER.error("Not configured yet. Please run 'config' first.")
-            case _:
-                _LOGGER.error("Unknown command: %s", command)
-
-        return 0
-
-    async def start(
-        self,
-        config_file: str = "masterthermconnect.cfg",
-        password: str = "",
-    ) -> None:
-        """Run the CLI shell."""
-        _LOGGER.info(
-            "Entering Mastertherm Connect CLI Shell. Type 'help' for commands.\n"
+# ---------------------------------------------------------------- commands
+@click.command()
+@pass_state
+def config(state: AppState) -> None:
+    """Configure the API / local connection and optionally save it."""
+    if click.confirm("Configure the online API?", default=True):
+        state.api_configured = True
+        version = click.prompt(
+            "App version: 1 = MasterTherm (<2022), 2 = MasterTherm Touch (>2022)",
+            type=click.Choice(["1", "2"]),
         )
-        self._config_file = config_file
-        if password != "":
-            self._password = password
+        state.api_version = "v1" if version == "1" else "v2"
+        state.username = click.prompt("Username")
+        state.password = click.prompt("Password", hide_input=True)
 
-        if await self.load_config() == -1:
-            await self.configure([])
-
-        while True:
-            command = input("$> ")
-            if command == "exit":
-                break
-            elif command.startswith("help"):
-                self.display_help(command)
-            else:
-                items: list[str] = command.split(" ")
-                await self.process_command(items[0], items[1:])
-
-    def display_help(self, help_args: str) -> None:
-        """Display help information."""
-        _LOGGER.info(
-            "Mastertherm Connect CLI tester, Shell Available Commands:\n"
-            "  - help: Display this help message\n"
-            "  - config: Configure the Mastertherm Connect CLI Shell\n"
-            "  - exit: Exit the shell\n"
-        )
-
-
-def get_arguments(argv: list[str] | None) -> argparse.Namespace:
-    """Read the Arguments passed in."""
-    # formatter_class=argparse.MetavarTypeHelpFormatter,
-    parser = argparse.ArgumentParser(
-        prog="masterthermconnect",
-        description=(
-            "Mastertherm Connect CLI Tester, used for debug purposes, "
-            "allows you to get and set registers and other information for testing"
-        ),
-        epilog=(
-            "If using the API, please ensure you do not ping the server too often, or you may get your IP blocked."
-        ),
-    )
-    parser.add_argument(
-        "-v",
-        "--version",
-        action="version",
-        version="Mastertherm Connect CLI Tester Version: " + __version__,
-        help="display the Mastertherm Connect CLI Tester Version",
-    )
-
-    # Sub Commands are get and set:
-    subparsers = parser.add_subparsers(
-        title="commands",
-        description=(
-            "Valid commands, use -h to get more help after the command for specific help."
-        ),
-        help="Retrieve and Send data to or from the API.",
-    )
-
-    parser_shell = subparsers.add_parser("shell", help="start the CLI Shell")
-    parser_shell.set_defaults(command="shell")
-    parser_shell.add_argument(
-        "-c", "--config", type=str, help="the configuration file, to use."
-    )
-    parser_shell.add_argument(
-        "-p", "--password", type=str, help="the API login password."
-    )
-
-    return parser.parse_args(argv)
-
-
-def main(argv: list[str] | None = None) -> str | int | None:
-    """Mastertherm Connect CLI."""
-    _LOGGER.setLevel(logging.INFO)
-    _LOGGER.addHandler(logging.StreamHandler(sys.stdout))
-
-    # Arg Parse raises SystemExit, get return value
-    try:
-        args: argparse.Namespace = get_arguments(argv)
-    except SystemExit as ex:
-        return ex.code
-
-    # Check we have any arguments
-    try:
-        if not args.command:
-            return -1
-    except Exception:
-        _LOGGER.info("usage: masterthermconnect -h")
-        return 0
-
-    if args.command == "shell":
-        shell = MasterthermCLIShell()
-        if args.config:
-            return asyncio.run(
-                shell.start(config_file=args.config, password=args.password)
+        state.session = ClientSession(timeout=ClientTimeout(total=10))
+        state.run(
+            state.controller.enable_api(
+                state.username,
+                state.password,
+                state.session,
+                api_version=state.api_version,
             )
-        else:
-            return asyncio.run(shell.start(password=args.password))
+        )
+        state.run(state.controller.connect())
+
+    if click.confirm("Configure a local IP?", default=True):
+        state.local_configured = True
+        state.local_ip = click.prompt("Heat pump IP address")
+        if state.hp_type is None:
+            choice = click.prompt(
+                "Controller type: 1 = pco5, 2 = uPC", type=click.Choice(["1", "2"])
+            )
+            state.hp_type = "pco5_0" if choice == "1" else "uPC_0"
+
+    if click.confirm("Save the configuration?", default=True):
+        state.save()
+        click.echo(f"Saved to {state.config_file}")
+
+
+@click.command()
+@click.argument("register", type=int)
+@click.option("--host", help="Override the configured local IP.")
+@pass_state
+def get(state: AppState, register: int, host: str | None) -> None:
+    """Read a modbus REGISTER from the heat pump."""
+    host = host or state.local_ip
+    if not host:
+        raise click.UsageError("No local IP configured, run 'config' or pass --host.")
+
+    async def _get() -> dict[str, Any]:
+        modbus = MasterthermModbus(host, state.hp_type or "mt_0")
+        await modbus.connect()
+        try:
+            return await modbus.get_registers(register)
+        finally:
+            modbus.close()
+
+    click.echo(f"Register {register}: {state.run(_get())}")
+
+
+@click.command(name="set")
+@click.argument("register", type=int)
+@click.argument("value", type=int)
+@pass_state
+def set_(state: AppState, register: int, value: int) -> None:
+    """Write VALUE to a modbus REGISTER."""
+    raise click.ClickException("Not implemented yet.")
+
+
+# ------------------------------------------------- one-shot CLI + the shell
+@click.group()
+@click.version_option(
+    __version__,
+    "-v",
+    "--version",
+    message="Mastertherm Connect CLI Tester Version: %(version)s",
+)
+@click.option(
+    "-c",
+    "--config",
+    "config_file",
+    default="masterthermconnect.cfg",
+    show_default=True,
+    type=click.Path(dir_okay=False),
+    help="The configuration file to use.",
+)
+@click.option(
+    "-p", "--password", envvar="MASTERTHERM_PASSWORD", help="The API login password."
+)
+@click.pass_context
+def cli(ctx: click.Context, config_file: str, password: str | None) -> None:
+    """Mastertherm Connect CLI Tester, used for debug purposes.
+
+    If using the API, don't ping the server too often or your IP may be blocked.
+    """
+    ctx.obj = AppState(config_file=config_file, password=password)
+    ctx.call_on_close(lambda: ctx.obj.run(ctx.obj.close()))
+
+
+for _cmd in (config, get, set_):
+    cli.add_command(_cmd)
+
+
+@cli.command()
+@pass_state
+def shell(state: AppState) -> None:
+    """Start the interactive shell."""
+    # Same commands, but a group that does NOT rebuild state each line.
+    repl = click.Group(
+        commands={c.name: c for c in (config, get, set_) if c.name is not None}
+    )
+
+    if not state.load():
+        click.echo("No configuration found, starting setup.")
+        shlex_run(repl, ["config"], state)
+
+    click.echo("Mastertherm Connect shell. Type 'help' for commands, 'exit' to quit.")
+    while True:
+        try:
+            line = input("$> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            click.echo()
+            break
+        if not line:
+            continue
+        if line in ("exit", "quit"):
+            break
+        if line == "help":
+            line = "--help"
+        shlex_run(repl, shlex.split(line), state)
+
+
+def shlex_run(group: click.Group, args: list[str], state: AppState) -> None:
+    """Dispatch one shell line, reporting errors instead of exiting."""
+    try:
+        group.main(args=args, prog_name="", obj=state, standalone_mode=False)
+    except click.exceptions.Exit:
+        pass
+    except click.Abort:
+        click.echo("Aborted.")
+    except click.ClickException as ex:
+        ex.show()
+    except Exception:
+        _LOGGER.exception("Command failed")
+
+
+def main() -> None:
+    """Run the CLI."""
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
+    cli()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
