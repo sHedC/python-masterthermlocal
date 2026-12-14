@@ -6,10 +6,16 @@ import time
 from datetime import datetime, timedelta
 from hashlib import sha1
 from json.decoder import JSONDecodeError
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import quote_plus, urljoin
 
-from aiohttp import ClientConnectionError, ClientSession, ContentTypeError
+from aiohttp import (
+    ClientConnectionError,
+    ClientResponse,
+    ClientSession,
+    ContentTypeError,
+)
 from natsort import natsorted
 
 from masterthermconnect.const import (
@@ -78,8 +84,8 @@ class MasterthermAPI:
 
         self.__session = session
         self.__api_version = api_version
-        self.__token = None
-        self.__expires = None
+        self.__token: str | None = None
+        self.__expires: datetime | None = None
 
         # Setup the Session Details based on if Old or New API.
         codeduser = quote_plus(username)
@@ -109,7 +115,7 @@ class MasterthermAPI:
 
         return False
 
-    async def __post(self, url: str, params: str) -> dict:
+    async def __post(self, url: str, params: str) -> dict[str, Any]:
         """Push updates to the API."""
         if await self.__token_expired():
             _LOGGER.info("__post: Token Expired, Refreshing Token.")
@@ -119,7 +125,7 @@ class MasterthermAPI:
         try:
             if self.__api_version == "v1":
                 # Original uses post, with Cookie Token
-                cookies = {"PHPSESSID": self.__token, "$version": "1"}
+                cookies = {"PHPSESSID": self.__token or "", "$version": "1"}
                 response = await self.__session.post(
                     urljoin(URL_BASE, url),
                     data=params,
@@ -138,54 +144,13 @@ class MasterthermAPI:
                         "Connection": "close",
                     },
                 )
-
-            _LOGGER.debug(
-                "__post: response status: %s, content: %s",
-                response.status,
-                await response.text(),
-            )
-            response_json = await response.json()
         except ClientConnectionError as ex:
             _LOGGER.error("Client Connection Error: %s", ex)
             raise MasterthermConnectionError("3", "Client Connection Error") from ex
-        except JSONDecodeError as ex:
-            response_text = await response.text()
-            _LOGGER.error(
-                "JSON Decode Error: %s:%s",
-                response.status,
-                response_text,
-            )
-            raise MasterthermResponseFormatError(response.status, response_text) from ex
-        except ContentTypeError as ex:
-            if response.status == 504:
-                raise MasterthermServerTimeoutError(
-                    response.status, response.reason
-                ) from ex
 
-            response_text = await response.text()
-            if response_text == "User not logged in":
-                raise MasterthermTokenInvalid(response.status, response_text) from ex
-            else:
-                _LOGGER.error(
-                    "Mastertherm API some other error: %s:%s",
-                    response.status,
-                    response_text,
-                )
-                raise MasterthermConnectionError(response.status, response_text) from ex
+        return await self.__process_response("__post", response)
 
-        # Version 2 responds with an error and json.
-        # We should only get something other than 200 if the servers are down.
-        if response.status != 200:
-            # Deal with the v2 error if we have a response
-            if response_json["status"]["id"] == 401:
-                raise MasterthermTokenInvalid(response.status, response_json)
-            else:
-                _LOGGER.error("Mastertherm API some other error: %s", response_json)
-                raise MasterthermResponseFormatError(response.status, response_json)
-
-        return response_json
-
-    async def __get(self, url: str, params: str) -> dict:
+    async def __get(self, url: str, params: str) -> dict[str, Any]:
         """Get updates from the API, for old this mostly uses Post."""
         if await self.__token_expired():
             _LOGGER.info("__get: Token Expired, Refreshing Token.")
@@ -195,7 +160,7 @@ class MasterthermAPI:
         try:
             if self.__api_version == "v1":
                 # Original uses post, with Cookie Token
-                cookies = {"PHPSESSID": self.__token, "$version": "1"}
+                cookies = {"PHPSESSID": self.__token or "", "$version": "1"}
                 response = await self.__session.post(
                     urljoin(URL_BASE, url),
                     data=params,
@@ -213,13 +178,24 @@ class MasterthermAPI:
                         "Connection": "close",
                     },
                 )
+        except ClientConnectionError as ex:
+            _LOGGER.error("Client Connection Error: %s", ex)
+            raise MasterthermConnectionError("3", "Client Connection Error") from ex
 
+        return await self.__process_response("__get", response)
+
+    async def __process_response(
+        self, caller: str, response: ClientResponse
+    ) -> dict[str, Any]:
+        """Decode a response, raising the matching Mastertherm error."""
+        try:
             _LOGGER.debug(
-                "__get: response status: %s, content: %s",
+                "%s: response status: %s, content: %s",
+                caller,
                 response.status,
                 await response.text(),
             )
-            response_json = await response.json()
+            response_json: dict[str, Any] = await response.json()
         except ClientConnectionError as ex:
             _LOGGER.error("Client Connection Error: %s", ex)
             raise MasterthermConnectionError("3", "Client Connection Error") from ex
@@ -234,32 +210,48 @@ class MasterthermAPI:
         except ContentTypeError as ex:
             if response.status == 504:
                 raise MasterthermServerTimeoutError(
-                    response.status, response.reason
+                    response.status, response.reason or ""
                 ) from ex
 
             response_text = await response.text()
             if response_text == "User not logged in":
                 raise MasterthermTokenInvalid(response.status, response_text) from ex
-            else:
-                _LOGGER.error(
-                    "Mastertherm API some other error: %s:%s",
-                    response.status,
-                    response_text,
-                )
-                raise MasterthermConnectionError(response.status, response_text) from ex
+
+            _LOGGER.error(
+                "Mastertherm API some other error: %s:%s",
+                response.status,
+                response_text,
+            )
+            raise MasterthermConnectionError(response.status, response_text) from ex
 
         # Version 2 responds with an error and json.
+        # We should only get something other than 200 if the servers are down.
         if response.status != 200:
             # Deal with the v2 error if we have a response
             if response_json["status"]["id"] == 401:
                 raise MasterthermTokenInvalid(response.status, response_json)
-            else:
-                _LOGGER.error("Mastertherm API some other error: %s", response_json)
-                raise MasterthermResponseFormatError(response.status, response_json)
+
+            _LOGGER.error("Mastertherm API some other error: %s", response_json)
+            raise MasterthermResponseFormatError(response.status, response_json)
 
         return response_json
 
-    async def __connect_refresh(self) -> dict:
+    async def __with_retry(
+        self, request: Callable[[], Awaitable[dict[str, Any]]]
+    ) -> dict[str, Any]:
+        """Run a request, retrying once on an expired token or server timeout."""
+        try:
+            return await request()
+        except MasterthermTokenInvalid as ex:
+            _LOGGER.info("Token Expired Early Retrying: %s:%s", ex.status, ex.message)
+            self.__expires = None
+        except MasterthermServerTimeoutError as ex:
+            _LOGGER.info("API Timed Out Retry: %s:%s", ex.status, ex.message)
+
+        await asyncio.sleep(0.5)
+        return await request()
+
+    async def __connect_refresh(self) -> dict[str, Any]:
         """Perform the Connect only or refresh token."""
         # Connect based on requirements
         if self.__api_version == "v1":
@@ -287,7 +279,7 @@ class MasterthermAPI:
             )
             raise MasterthermConnectionError(str(response.status), error_msg)
 
-        response_json = await response.json()
+        response_json: dict[str, Any] = await response.json()
 
         # Separate process for Old and New API's
         if self.__api_version == "v1":
@@ -331,7 +323,7 @@ class MasterthermAPI:
         else:
             return URL_BASE_NEW
 
-    async def connect(self) -> dict:
+    async def connect(self) -> dict[str, Any]:
         """Perform the connection to the Mastertherm API Server.
 
         Returns:
@@ -362,7 +354,7 @@ class MasterthermAPI:
 
         return response_json
 
-    async def get_device_info(self, module_id: str, unit_id: str) -> dict:
+    async def get_device_info(self, module_id: str, unit_id: str) -> dict[str, Any]:
         """Get the Device information.
 
         Args:
@@ -379,35 +371,21 @@ class MasterthermAPI:
             MasterthermServerTimeoutError - Server Timed Out more than once.
 
         """
-        retry = False
         params = f"moduleid={module_id}&unitid={unit_id}&application=android"
 
         _LOGGER.info("Get Device Info %s:%s", module_id, unit_id)
-        try:
-            response_json = await self.__get(
+        response_json = await self.__with_retry(
+            lambda: self.__get(
                 url=URL_PUMPINFO if self.__api_version == "v1" else URL_PUMPINFO_NEW,
                 params=params,
             )
-        except MasterthermTokenInvalid as ex:
-            _LOGGER.info("Token Expired Early Retry: %s:%s", ex.status, ex.message)
-            retry = True
-            self.__expires = None
-        except MasterthermServerTimeoutError as ex:
-            _LOGGER.info("API Timed Out Retry: %s:%s", ex.status, ex.message)
-            retry = True
-
-        if retry:
-            await asyncio.sleep(0.5)
-            response_json = await self.__get(
-                url=URL_PUMPINFO if self.__api_version == "v1" else URL_PUMPINFO_NEW,
-                params=params,
-            )
+        )
 
         return response_json
 
     async def get_device_data(
         self, module_id: str, unit_id: str, last_update_time: str | None = None
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Get the Device lastest data.
 
         Args:
@@ -426,7 +404,6 @@ class MasterthermAPI:
             MasterthermServerTimeoutError - Server Timed Out more than once.
 
         """
-        retry = False
         params = f"moduleId={module_id}&deviceId={unit_id}&application=android&"
         if last_update_time is None:
             params = (
@@ -440,25 +417,12 @@ class MasterthermAPI:
             )
 
         _LOGGER.info("Get Device Data %s:%s", module_id, unit_id)
-        try:
-            response_json = await self.__get(
+        response_json = await self.__with_retry(
+            lambda: self.__get(
                 url=URL_PUMPDATA if self.__api_version == "v1" else URL_PUMPDATA_NEW,
                 params=params,
             )
-        except MasterthermTokenInvalid as ex:
-            _LOGGER.info("Token Expired Early Retrying: %s:%s", ex.status, ex.message)
-            retry = True
-            self.__expires = None
-        except MasterthermServerTimeoutError as ex:
-            _LOGGER.info("API Timed Out Retry: %s:%s", ex.status, ex.message)
-            retry = True
-
-        if retry:
-            await asyncio.sleep(0.5)
-            response_json = await self.__get(
-                url=URL_PUMPDATA if self.__api_version == "v1" else URL_PUMPDATA_NEW,
-                params=params,
-            )
+        )
 
         # Check for Errors with the Pump.
         error_id = response_json["error"]["errorId"]
@@ -480,8 +444,10 @@ class MasterthermAPI:
             del response_json["data"][data_file]
 
             # Sort the Data
-            sorted_reg = {}
-            device_reg = response_json["data"]["varData"][str(unit_id).zfill(3)]
+            sorted_reg: dict[str, Any] = {}
+            device_reg: dict[str, Any] = response_json["data"]["varData"][
+                str(unit_id).zfill(3)
+            ]
             for key in natsorted(device_reg.keys()):
                 sorted_reg[key] = device_reg[key]
             response_json["data"]["varData"][str(unit_id).zfill(3)] = sorted_reg
@@ -512,7 +478,6 @@ class MasterthermAPI:
             MasterthermServerTimeoutError - Server Timed Out more than once.
 
         """
-        retry = False
         params = (
             f"moduleId={module_id}&deviceId={unit_id}&"
             + "configFile=varfile_mt1_config&messageId=1&errorResponse=true&"
@@ -520,29 +485,14 @@ class MasterthermAPI:
         )
 
         _LOGGER.info("Set Device Reg %s:%s:%s:%s", module_id, unit_id, register, value)
-        try:
-            response_json = await self.__post(
+        response_json = await self.__with_retry(
+            lambda: self.__post(
                 url=(
                     URL_POSTUPDATE if self.__api_version == "v1" else URL_POSTUPDATE_NEW
                 ),
                 params=params,
             )
-        except MasterthermTokenInvalid as ex:
-            _LOGGER.info("Token Expired Early Retrying: %s:%s", ex.status, ex.message)
-            retry = True
-            self.__expires = None
-        except MasterthermServerTimeoutError as ex:
-            _LOGGER.info("API Timed Out Retry: %s:%s", ex.status, ex.message)
-            retry = True
-
-        if retry:
-            await asyncio.sleep(0.5)
-            response_json = await self.__post(
-                url=(
-                    URL_POSTUPDATE if self.__api_version == "v1" else URL_POSTUPDATE_NEW
-                ),
-                params=params,
-            )
+        )
 
         _LOGGER.info("Set Device Reg response: %s", response_json)
 

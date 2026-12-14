@@ -14,7 +14,7 @@ import click
 from aiohttp import ClientSession, ClientTimeout
 
 from masterthermconnect import MasterthermController, __version__
-from masterthermconnect.discovery import discover
+from masterthermconnect.discovery import DiscoveredHeatPump, discover
 from masterthermconnect.exceptions import MasterthermError
 from masterthermconnect.modbus import MasterthermModbus
 from masterthermconnect.modbusmap import DEFAULT_PORT
@@ -153,7 +153,7 @@ def parse_value(value: str) -> bool | int | float:
         return float(value)
 
 
-async def _scan(timeout: float) -> list:
+async def _scan(timeout: float) -> list[DiscoveredHeatPump]:
     click.echo("Searching the network for heat pumps, this may take a few seconds.")
     found = await discover(networks=["172.16.36.0/24"], timeout=timeout)
     for i, pump in enumerate(found, 1):
@@ -314,7 +314,7 @@ def compare(state: AppState, device: str | None) -> None:
     if state.password is None:
         state.password = click.prompt(f"Password for {state.username}", hide_input=True)
 
-    async def _both() -> tuple[dict, dict, str]:
+    async def _both() -> tuple[dict[str, Any], dict[str, Any], str]:
         # An API only controller, so the registers really come from the API.
         state.session = state.session or ClientSession(timeout=ClientTimeout(total=10))
         api_controller = MasterthermController(

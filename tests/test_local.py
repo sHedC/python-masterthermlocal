@@ -1,6 +1,6 @@
 """Test local Modbus access and how it combines with the web API."""
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -19,13 +19,20 @@ def make_modbus(registers: dict[str, str], mapping: str = "mt_0") -> Mastertherm
     )
 
 
+def get_modbus(controller: MasterthermController) -> MasterthermModbus:
+    """Return the controller's private local Modbus handler."""
+    return cast(
+        MasterthermModbus, getattr(controller, "_MasterthermController__modbus")
+    )
+
+
 def use_fake_local(
     controller: MasterthermController, registers: dict[str, str], mapping: str
 ) -> FakeModbusClient:
     """Swap the controller's local client for a fake one."""
-    modbus: MasterthermModbus = controller._MasterthermController__modbus  # type: ignore[attr-defined]
+    modbus = get_modbus(controller)
     client = FakeModbusClient(registers, mapping)
-    modbus._client = client
+    modbus._client = client  # pyright: ignore[reportPrivateUsage]
     return client
 
 
@@ -50,7 +57,7 @@ async def test_negative_and_write_encoding() -> None:
     registers = fixture_registers()
     registers["A_3"] = "-5.3"
     modbus = make_modbus(registers)
-    client: FakeModbusClient = modbus._client
+    client = cast(FakeModbusClient, modbus._client)  # pyright: ignore[reportPrivateUsage]
 
     assert await modbus.get_register("A_3") == "-5.3"
 
@@ -110,11 +117,11 @@ async def test_both_prefers_local_and_picks_mapping() -> None:
     controller = MasterthermController(
         "user",
         "pass",
-        object(),
-        "v1",  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        "v1",
         local_host="192.0.2.10",
     )
-    modbus: MasterthermModbus = controller._MasterthermController__modbus  # type: ignore[attr-defined]
+    modbus = get_modbus(controller)
     modbus.set_mapping("mt_1")
     client = use_fake_local(controller, fixture_registers(), "mt_0")
 
@@ -137,8 +144,8 @@ async def test_falls_back_to_api() -> None:
     controller = MasterthermController(
         "user",
         "pass",
-        object(),
-        "v1",  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        "v1",
         local_host="192.0.2.10",
     )
     client = use_fake_local(controller, fixture_registers(), "mt_0")

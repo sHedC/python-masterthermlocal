@@ -15,7 +15,7 @@ class Special:
         self.data_type = data_type
         self.condition = condition
 
-    def evaluate(self, formula: str, values: list) -> Any:
+    def evaluate(self, formula: str, values: list[Any]) -> Any:
         """Evalulate the items based on the condition."""
         converted_formula = formula.format(*values)
         result = eval(converted_formula, {}, {})  # pylint: disable=W0123

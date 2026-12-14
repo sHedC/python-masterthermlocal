@@ -21,7 +21,7 @@ dependencies = [
     "natsort>=8.4.0",
     "pymodbus>=3.9.2,<3.10",
 ]
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 
 [project.optional-dependencies]
 dev = ["bumpver", "pytest", "pytest-asyncio", "pytest-cov", "ruff"]
@@ -71,7 +71,7 @@ combine_as_imports = true
 profile = "black"
 
 [tool.mypy]
-python_version = "3.13"
+python_version = "3.14"
 ignore_errors = true
 follow_imports = "silent"
 ignore_missing_imports = true
@@ -112,7 +112,7 @@ include-package-data = false
 
 [tool.tox]
 requires = ["tox>=4.26"]
-env_list = ["3.13", "3.12", "3.11"]
+env_list = ["3.14","3.13", "3.12"]
 
 [tool.tox.env_run_base]
 description = "Run test under {base_python}"

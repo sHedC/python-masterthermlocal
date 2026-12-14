@@ -12,7 +12,7 @@ as a fallback if the local connection fails.
 
 import logging
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from aiohttp import ClientSession
 
@@ -219,7 +219,9 @@ class MasterthermController:
             self.__modbus.close()
 
     # ------------------------------------------------------------- data helpers
-    def __convert_data(self, item_type: Any, item_value: Any, registers: dict) -> Any:
+    def __convert_data(
+        self, item_type: Any, item_value: Any, registers: dict[str, Any]
+    ) -> Any:
         """Convert the data for use with Populate Data."""
         if isinstance(item_type, Special):
             special_item: Special = item_type
@@ -240,8 +242,8 @@ class MasterthermController:
         return item_type(registers[item_value])
 
     @staticmethod
-    def __formula_values(items: list, registers: dict) -> list:
-        values = []
+    def __formula_values(items: list[Any], registers: dict[str, Any]) -> list[Any]:
+        values: list[Any] = []
         for item in items:
             if item[0] is bool:
                 values.append(bool(int(registers[item[1]])))
@@ -249,14 +251,16 @@ class MasterthermController:
                 values.append(item[0](registers[item[1]]))
         return values
 
-    def __populate_data(self, device_map: dict, registers: dict) -> dict:
+    def __populate_data(
+        self, device_map: dict[str, Any], registers: dict[str, Any]
+    ) -> dict[str, Any]:
         """Populate the Data from the api_full_data and DeviceMap."""
-        data = {}
+        data: dict[str, Any] = {}
         for key, item in device_map.items():
             if not isinstance(item, dict):
                 data[key] = self.__convert_data(item[0], item[1], registers)
             else:
-                data[key] = self.__populate_data(item, registers)
+                data[key] = self.__populate_data(cast(dict[str, Any], item), registers)
         return data
 
     def __get_hc_name(self, hc_id: int, device_key: str) -> str:
@@ -272,10 +276,10 @@ class MasterthermController:
             for key in DEVICE_READ_HCMAP[HC_MAP[hc_id]["id"]]["name"][1]
         )
 
-    def __hc_enabled(self, device_key: str) -> dict:
+    def __hc_enabled(self, device_key: str) -> dict[str, Any]:
         """Enable the Pads for the devices, decoded as best as possible."""
         full_data = self.__devices[device_key]["api_full_data"]
-        hc_info = {}
+        hc_info: dict[str, Any] = {}
 
         # The following check_code is used to deal with some legacy types
         version = int(full_data["I_104"])
@@ -308,7 +312,7 @@ class MasterthermController:
 
         return hc_info
 
-    def __is_local(self, device: dict) -> bool:
+    def __is_local(self, device: dict[str, Any]) -> bool:
         """Return True if the device can be read over the local connection."""
         return (
             self.__modbus is not None
@@ -316,7 +320,7 @@ class MasterthermController:
         )
 
     # ------------------------------------------------------------------ updates
-    async def __update_api_info(self, device: dict) -> None:
+    async def __update_api_info(self, device: dict[str, Any]) -> None:
         """Refresh the device information from the API, rate limited."""
         if self.__api is None:
             return
@@ -355,7 +359,7 @@ class MasterthermController:
                 _LOGGER.info("Using local mapping for controller %s", controller)
                 self.__modbus.set_mapping(controller)
 
-    async def __update_local_data(self, device: dict) -> bool:
+    async def __update_local_data(self, device: dict[str, Any]) -> bool:
         """Read the registers over Modbus, return False if it failed."""
         assert self.__modbus is not None
         try:
@@ -378,7 +382,7 @@ class MasterthermController:
         device["data"]["operating_mode"] = "online"
         return True
 
-    async def __update_api_data(self, device: dict, full_load: bool) -> None:
+    async def __update_api_data(self, device: dict[str, Any], full_load: bool) -> None:
         """Refresh the device data from the API, rate limited."""
         assert self.__api is not None
         module_id = device["info"]["module_id"]
@@ -585,7 +589,7 @@ class MasterthermController:
         elif self.__full_refresh_min is None:
             self.__full_refresh_min = 15
 
-    def __populate_info(self, device: dict) -> None:
+    def __populate_info(self, device: dict[str, Any]) -> None:
         """Populate the device info from the API info or the registers."""
         info = device["info"]
         api_info = device["api_info"]
@@ -668,7 +672,7 @@ class MasterthermController:
                 device["data"].pop("control_curve_cooling")
 
             # Set if circuits are enabled or not, remove circuits not enabled.
-            hc_circuits: dict = device["data"]["heating_circuits"]
+            hc_circuits: dict[str, Any] = device["data"]["heating_circuits"]
             for hc_id, hc_enabled in self.__hc_enabled(device_id).items():
                 if not hc_enabled:
                     hc_circuits.pop(hc_id)
@@ -703,7 +707,7 @@ class MasterthermController:
 
         return True
 
-    def get_devices(self) -> dict:
+    def get_devices(self) -> dict[str, Any]:
         """Return a List of the Devices with plus information.
 
         Returns:
@@ -712,14 +716,14 @@ class MasterthermController:
         """
         return {device_id: d["info"] for device_id, d in self.__devices.items()}
 
-    def get_device_info(self, module_id: str, unit_id: str) -> dict:
+    def get_device_info(self, module_id: str, unit_id: str) -> dict[str, Any]:
         """Get the Information for a specific device."""
         device = self.__devices.get(f"{module_id}_{unit_id}")
         return device["info"] if device else {}
 
     def get_device_registers(
         self, module_id: str, unit_id: str, last_updated: bool = False
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Get the Device Register Data.
 
         Args:
@@ -733,7 +737,7 @@ class MasterthermController:
             return {}
         return device["api_update_data" if last_updated else "api_full_data"]
 
-    def get_device_data(self, module_id: str, unit_id: str) -> dict:
+    def get_device_data(self, module_id: str, unit_id: str) -> dict[str, Any]:
         """Get the Device Normalised Data."""
         device = self.__devices.get(f"{module_id}_{unit_id}")
         return device["data"] if device else {}
@@ -762,9 +766,9 @@ class MasterthermController:
             raise MasterthermEntryNotFound("401", f"{keys[-1]} in {entry} not found.")
         return data[keys[-1]]
 
-    def get_diagnostics_data(self, hide_sensitive: bool = True) -> dict:
+    def get_diagnostics_data(self, hide_sensitive: bool = True) -> dict[str, Any]:
         """Get full diagnostics data hiding sensitive information by default."""
-        diagnostics_data = {}
+        diagnostics_data: dict[str, Any] = {}
         new_module_id = 1111
         old_module_id = ""
 

@@ -4,24 +4,34 @@
 */
 {
     "name": "sHedC/python-masterthermlocal",
-    "image": "mcr.microsoft.com/devcontainers/python:3.13",
-	"postCreateCommand": "pip install --upgrade pip && pip install --user -r requirements.txt && python3 -m pip install -e .",
-	"customizations": {
-		"vscode": {
-			"settings": {
+    "image": "mcr.microsoft.com/devcontainers/python:3.14",
+    "postCreateCommand": "pip install --upgrade pip && pip install --user -r requirements.txt && python3 -m pip install -e .",
+    "customizations": {
+        "vscode": {
+            "settings": {
                 "files.eol": "\n",
                 "editor.tabSize": 4,
-				"editor.defaultFormatter": "ms-python.black-formatter",
+                "editor.defaultFormatter": "ms-python.black-formatter",
                 "editor.formatOnPaste": true,
                 "editor.formatOnSave": true,
                 "editor.formatOnType": false,
-				"extensions.ignoreRecommendations": true,
+                "extensions.ignoreRecommendations": true,
                 "files.trimTrailingWhitespace": true,
+                "remote.autoForwardPorts": false,
                 "python.analysis.autoImportCompletions": true,
-                "python.analysis.include": ["masterthermconect"],
-                "python.analysis.exclude": ["**/node_moduels", "**/__pycache__"],
+                "python.analysis.include": [
+                    "masterthermconnect"
+                ],
+                "python.analysis.exclude": [
+                    "**/node_modules",
+                    "**/__pycache__",
+                    "build",
+                    "dist"
+                ],
                 "python.analysis.useLibraryCodeForTypes": true,
-                "python.analysis.strict": ["masterthermconect"],
+                "python.analysis.strict": [
+                    "masterthermconnect"
+                ],
                 "python.analysis.typeCheckingMode": "strict",
                 "python.analysis.diagnosticSeverityOverrides": {
                     "reportMissingImports": "information",
@@ -32,8 +42,8 @@
                     "reportMissingParameterType": "information"
                 },
                 "python.defaultInterpreterPath": "/usr/local/bin/python",
-				"python.testing.unittestEnabled": false,
-				"python.testing.pytestEnabled": true,
+                "python.testing.unittestEnabled": false,
+                "python.testing.pytestEnabled": true,
                 "[python]": {
                     "editor.defaultFormatter": "charliermarsh.ruff",
                     "editor.codeActionsOnSave": {
@@ -41,19 +51,19 @@
                         "source.fixAll": "explicit"
                     }
                 }
-			},
-			"extensions": [
-				"ms-python.python",
-				"ms-python.vscode-pylance",
-				"ms-python.black-formatter",
-				"charliermarsh.ruff",
-				"github.vscode-pull-request-github",
-				"mikestead.dotenv",
-				"ryanluker.vscode-coverage-gutters",
-				"tamasfe.even-better-toml"
-			]
-		}
-	},
+            },
+            "extensions": [
+                "ms-python.python",
+                "ms-python.vscode-pylance",
+                "ms-python.black-formatter",
+                "charliermarsh.ruff",
+                "github.vscode-pull-request-github",
+                "mikestead.dotenv",
+                "ryanluker.vscode-coverage-gutters",
+                "tamasfe.even-better-toml"
+            ]
+        }
+    },
     "remoteUser": "vscode",
     "containerUser": "vscode",
     //"runArgs": [

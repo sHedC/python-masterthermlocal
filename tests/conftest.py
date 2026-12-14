@@ -13,14 +13,14 @@ from masterthermconnect.modbusmap import MAPPING
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def load_json(name: str) -> dict:
+def load_json(name: str) -> dict[str, Any]:
     """Load a JSON fixture."""
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
 def fixture_registers(name: str = "pumpdata_1234_1_0.json") -> dict[str, str]:
     """Return the raw registers from an API pumpdata fixture."""
-    data = load_json(name)["data"]
+    data: dict[str, dict[str, dict[str, str]]] = load_json(name)["data"]
     var_file = next(iter(data.values()))
     return dict(next(iter(var_file.values())))
 
@@ -29,8 +29,8 @@ def fixture_registers(name: str = "pumpdata_1234_1_0.json") -> dict[str, str]:
 class FakeResult:
     """A pymodbus style response."""
 
-    registers: list[int] = field(default_factory=list)
-    bits: list[bool] = field(default_factory=list)
+    registers: list[int] = field(default_factory=list[int])
+    bits: list[bool] = field(default_factory=list[bool])
     error: bool = False
 
     def isError(self) -> bool:  # noqa: N802 - pymodbus API
@@ -121,19 +121,19 @@ class FakeAPI:
         """Ignore the login details."""
         FakeAPI.calls = []
 
-    async def connect(self) -> dict:
+    async def connect(self) -> dict[str, Any]:
         """Return the modules."""
         FakeAPI.calls.append("connect")
         return load_json("login_success.json")
 
-    async def get_device_info(self, module_id: str, unit_id: str) -> dict:
+    async def get_device_info(self, module_id: str, unit_id: str) -> dict[str, Any]:
         """Return the pump info."""
         FakeAPI.calls.append("info")
         return load_json("pumpinfo_1234_1.json")
 
     async def get_device_data(
         self, module_id: str, unit_id: str, last_update_time: Any = None
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Return the pump data in the normalised varData format."""
         FakeAPI.calls.append("data")
         result = load_json("pumpdata_1234_1_0.json")
