@@ -1,7 +1,7 @@
 """Constants used by the module."""
 
 DATE_FORMAT = "%a, %d-%b-%Y %H:%M:%S %Z"
-SUPPORTED_ROLES = ["400"]
+SUPPORTED_ROLES = ["400", "300"]
 SUPPORTED_API_VERSIONS = ["v1", "v2"]
 
 # Old Mastertherm Devices Pre 2022
@@ -52,6 +52,16 @@ CHAR_MAP = [
     "X",
     "Y",
     "Z",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
 ]
 
 # HC0 is the main heating cooling circuit which is enabled if HC1 to HC6 are not used.

@@ -17,12 +17,14 @@ classifiers = [
 keywords = ["Mastertherm heatpump", "local", "api", "client"]
 dependencies = [
     "aiohttp>=3.9.1",
-    "natsort>=8.4.0"
+    "click>=8.1",
+    "natsort>=8.4.0",
+    "pymodbus>=3.9.2,<3.10",
 ]
 requires-python = ">=3.11,<3.14"
 
 [project.optional-dependencies]
-dev = ["black", "bumpver", "isort", "pip-tools", "pytest"]
+dev = ["bumpver", "pytest", "pytest-asyncio", "pytest-cov", "ruff"]
 
 [project.scripts]
 masterthermconnect = "masterthermconnect.__main__:main"
