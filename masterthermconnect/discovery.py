@@ -5,7 +5,9 @@ Discovery works in two stages:
 
 1. Candidates: hosts in the ARP table with a Carel MAC address (fast and
    passive, Linux only) plus, optionally, every host on the local networks
-   with the Modbus port open.
+   with the Modbus port open. By default every network the host has an
+   interface on is swept, so each local VLAN; VLANs only reached through a
+   router must be given, or found from static routes with include_routes.
 2. Verification: each candidate is asked for the heat pump type register
    (I_14) over Modbus to confirm it looks like a Mastertherm.
 
@@ -17,6 +19,7 @@ import asyncio
 import contextlib
 import ipaddress
 import logging
+import re
 import socket
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -30,6 +33,13 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 # IEEE OUI registered to Carel S.p.A., maker of the controllers.
 CAREL_OUI = ("00:0a:5c",)
 ARP_TABLE = "/proc/net/arp"
+ROUTE_TABLE = "/proc/net/route"
+MAC_PATTERN = re.compile(r"[0-9a-fA-F]{2}([:-])[0-9a-fA-F]{2}(\1[0-9a-fA-F]{2}){4}")
+RTF_UP = 0x1
+RTF_GATEWAY = 0x2
+
+# Container and VM bridges, never where a heat pump lives.
+IGNORED_INTERFACES = ("docker", "br-", "veth", "virbr", "cni", "flannel", "tun")
 
 # Don't sweep anything larger than this, e.g. a /16 would take far too long.
 MAX_SWEEP_HOSTS = 1024
@@ -66,23 +76,106 @@ def read_arp_table(path: str = ARP_TABLE) -> dict[str, str]:
     return entries
 
 
+def is_mac(value: str) -> bool:
+    """Return True if value looks like a MAC address, e.g. 00:0A:5C:12:34:56."""
+    return bool(MAC_PATTERN.fullmatch(value.strip()))
+
+
+def normalize_mac(mac: str) -> str:
+    """Return the MAC address lower case with colons, e.g. 00:0a:5c:12:34:56."""
+    return mac.strip().lower().replace("-", ":")
+
+
 def is_carel_mac(mac: str | None) -> bool:
     """Return True if the MAC address belongs to Carel."""
-    return bool(mac) and mac.lower().replace("-", ":").startswith(CAREL_OUI)
+    return bool(mac) and normalize_mac(mac).startswith(CAREL_OUI)
 
 
-def default_networks() -> list[str]:
-    """Guess the local network as the /24 of the primary interface address.
+def read_route_table(path: str = ROUTE_TABLE) -> list[tuple[str, str, bool]]:
+    """Return [(interface, network, via_gateway)] from the Linux routing table.
+
+    Only routes that are up are returned, the default route is left out.
+    Empty if the table is not available (not Linux).
+    """
+    routes: list[tuple[str, str, bool]] = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            next(fh, None)  # header
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 8:
+                    continue
+                try:
+                    dest = socket.inet_ntoa(int(parts[1], 16).to_bytes(4, "little"))
+                    mask = socket.inet_ntoa(int(parts[7], 16).to_bytes(4, "little"))
+                    flags = int(parts[3], 16)
+                    network = ipaddress.ip_network(f"{dest}/{mask}", strict=False)
+                except ValueError:
+                    continue
+                if not flags & RTF_UP or network.prefixlen == 0:
+                    continue
+                routes.append((parts[0], str(network), bool(flags & RTF_GATEWAY)))
+    except OSError:
+        pass
+    return routes
+
+
+def _source_ip(target: str) -> str | None:
+    """Return the local address used to reach target.
 
     No packets are sent, connecting a UDP socket only selects the route.
     """
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("192.0.2.1", 9))  # TEST-NET-1, never routed
-            local_ip = sock.getsockname()[0]
+            sock.connect((target, 9))
+            return sock.getsockname()[0]
     except OSError:
-        return []
-    if local_ip.startswith("127."):
+        return None
+
+
+def _sweepable(network: ipaddress.IPv4Network) -> ipaddress.IPv4Network | None:
+    """Return the network, or the /24 holding our address if it is too large."""
+    if network.num_addresses <= MAX_SWEEP_HOSTS:
+        return network
+    local_ip = _source_ip(str(network.network_address + 1))
+    if local_ip and ipaddress.ip_address(local_ip) in network:
+        return ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
+    return None
+
+
+def default_networks(include_routes: bool = False) -> list[str]:
+    """Return the IPv4 networks of every local interface (each VLAN).
+
+    Networks larger than MAX_SWEEP_HOSTS are reduced to the /24 holding the
+    local address. Loopback, link-local and container/VM bridges are skipped.
+
+    Args:
+        include_routes: Also return networks reached through a static route
+            via a gateway, e.g. other VLANs behind a router. The default route
+            is never used, it says nothing about which networks exist.
+
+    """
+    networks: list[str] = []
+    for iface, net, via_gateway in read_route_table():
+        if via_gateway and not include_routes:
+            continue
+        if iface == "lo" or iface.startswith(IGNORED_INTERFACES):
+            continue
+        network = ipaddress.IPv4Network(net)
+        if network.is_loopback or network.is_link_local or network.is_multicast:
+            continue
+        sweep = _sweepable(network) if not via_gateway else network
+        if sweep is None or sweep.num_addresses > MAX_SWEEP_HOSTS:
+            _LOGGER.debug("Skipping network %s on %s, too large", net, iface)
+            continue
+        if str(sweep) not in networks:
+            networks.append(str(sweep))
+    if networks:
+        return networks
+
+    # No routing table (not Linux), guess the /24 of the primary interface.
+    local_ip = _source_ip("192.0.2.1")  # TEST-NET-1, never routed
+    if not local_ip or local_ip.startswith("127."):
         return []
     return [str(ipaddress.ip_network(f"{local_ip}/24", strict=False))]
 
@@ -135,17 +228,20 @@ async def discover(
     timeout: float = 1.0,
     concurrency: int = 64,
     verify: bool = True,
+    include_routes: bool = False,
 ) -> list[DiscoveredHeatPump]:
     """Find heat pumps on the local network.
 
     Args:
         networks: Networks to sweep e.g. ["192.168.1.0/24"], default is the
-            /24 of the primary interface.
+            network of every local interface, so each VLAN the host is on.
         port: The Modbus TCP port.
         sweep: If False only the ARP table is used.
         timeout: TCP connect timeout per host.
         concurrency: Maximum simultaneous connection attempts.
         verify: Confirm each candidate with a Modbus read.
+        include_routes: With the default networks, also sweep networks that
+            have a static route via a gateway.
 
     Returns:
         Heat pumps found, Carel MAC matches first.
@@ -160,7 +256,9 @@ async def discover(
 
     if sweep:
         hosts: list[str] = []
-        for net in networks if networks is not None else default_networks():
+        if networks is None:
+            networks = default_networks(include_routes)
+        for net in networks:
             network = ipaddress.ip_network(net, strict=False)
             if network.version != 4 or network.num_addresses > MAX_SWEEP_HOSTS:
                 _LOGGER.warning("Skipping network %s, too large or not IPv4", net)
@@ -179,6 +277,13 @@ async def discover(
             if host:
                 candidates[host] = DiscoveredHeatPump(host, port, arp.get(host))
 
+        # Connecting fills the ARP table for hosts on directly attached
+        # networks, read it again to get their MAC. Hosts behind a router
+        # have no MAC, the ARP table only has the router.
+        arp = read_arp_table()
+        for candidate in candidates.values():
+            candidate.mac = candidate.mac or arp.get(candidate.host)
+
     found: list[DiscoveredHeatPump] = []
     for candidate in candidates.values():
         if verify:
@@ -193,3 +298,55 @@ async def discover(
 
     found.sort(key=lambda c: (not c.verified, not is_carel_mac(c.mac), c.host))
     return found
+
+
+async def find_heatpump(
+    mac: str,
+    host: str | None = None,
+    networks: Iterable[str] | None = None,
+    port: int = DEFAULT_PORT,
+    timeout: float = 1.0,
+) -> str | None:
+    """Return the current IP of the heat pump with this MAC address.
+
+    Use it when the heat pump may have a new IP, e.g. no DHCP reservation.
+    The MAC is only known for heat pumps on a directly attached network
+    (same VLAN as one of this host's interfaces), never behind a router.
+
+    Args:
+        mac: The heat pump MAC address, saved from an earlier discovery.
+        host: The last known IP, kept if it still answers and the ARP table
+            does not show another MAC for it.
+        networks: Networks to sweep, default every local interface.
+        port: The Modbus TCP port.
+        timeout: TCP connect timeout per host.
+
+    Returns:
+        The IP, or None if the MAC was not found.
+
+    """
+    mac = normalize_mac(mac)
+
+    def _from_arp() -> str | None:
+        arp = read_arp_table()
+        if host and arp.get(host) == mac:
+            return host
+        return next((ip for ip, m in arp.items() if m == mac), None)
+
+    # Fast: the ARP table may already have it.
+    if (ip := _from_arp()) and await port_open(ip, port, timeout):
+        return ip
+
+    # The old IP still answers, connecting puts it in the ARP table.
+    if host and await port_open(host, port, timeout):
+        current = read_arp_table().get(host)
+        if current is None or current == mac:
+            return host  # Same device, or MAC unknown (routed network).
+        _LOGGER.info("%s is now %s, not %s, searching", host, current, mac)
+
+    # Sweep the networks, then look again.
+    _LOGGER.debug("Searching for %s", mac)
+    for pump in await discover(networks, port, timeout=timeout, verify=False):
+        if pump.mac == mac:
+            return pump.host
+    return None

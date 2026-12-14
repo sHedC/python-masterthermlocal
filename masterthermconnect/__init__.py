@@ -2,7 +2,12 @@
 
 from masterthermconnect.__version__ import __version__
 from masterthermconnect.controller import MasterthermController
-from masterthermconnect.discovery import DiscoveredHeatPump, discover, verify_heatpump
+from masterthermconnect.discovery import (
+    DiscoveredHeatPump,
+    discover,
+    find_heatpump,
+    verify_heatpump,
+)
 from masterthermconnect.exceptions import (
     MasterthermAuthenticationError,
     MasterthermConnectionError,
@@ -33,5 +38,6 @@ __all__ = [
     "MasterthermUnsupportedRole",
     "MasterthermUnsupportedVersion",
     "discover",
+    "find_heatpump",
     "verify_heatpump",
 ]

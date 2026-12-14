@@ -14,7 +14,15 @@ import click
 from aiohttp import ClientSession, ClientTimeout
 
 from masterthermconnect import MasterthermController, __version__
-from masterthermconnect.discovery import DiscoveredHeatPump, discover
+from masterthermconnect.discovery import (
+    DiscoveredHeatPump,
+    default_networks,
+    discover,
+    find_heatpump,
+    is_mac,
+    normalize_mac,
+    read_arp_table,
+)
 from masterthermconnect.exceptions import MasterthermError
 from masterthermconnect.modbus import MasterthermModbus
 from masterthermconnect.modbusmap import DEFAULT_PORT
@@ -36,6 +44,7 @@ class AppState:
     api_version: str | None = None
     username: str | None = None
     local_ip: str | None = None
+    local_mac: str | None = None
     local_port: int = DEFAULT_PORT
     hp_type: str | None = None
     module_id: str | None = None
@@ -60,7 +69,10 @@ class AppState:
             self.api_version = cfg.get("API", "api_version", fallback=None)
             self.username = cfg.get("API", "username", fallback=None)
         if self.local_configured:
-            self.local_ip = cfg.get("LOCAL", "local_ip", fallback=None)
+            local_ip = cfg.get("LOCAL", "local_ip", fallback="").strip()
+            self.local_ip = None if local_ip in ("", "None") else local_ip
+            mac = cfg.get("LOCAL", "mac", fallback="")
+            self.local_mac = normalize_mac(mac) if mac.strip() else None
             self.local_port = cfg.getint("LOCAL", "port", fallback=DEFAULT_PORT)
             self.hp_type = cfg.get("LOCAL", "hp_type", fallback=None) or None
             self.module_id = cfg.get("LOCAL", "module_id", fallback=None) or None
@@ -81,7 +93,8 @@ class AppState:
             }
         if self.local_configured:
             cfg["LOCAL"] = {
-                "local_ip": str(self.local_ip),
+                "local_ip": self.local_ip or "",
+                "mac": self.local_mac or "",
                 "port": str(self.local_port),
                 "hp_type": self.hp_type or "",
                 "module_id": self.module_id or "",
@@ -111,19 +124,48 @@ class AppState:
                     self.session,
                     api_version=str(self.api_version),
                 )
-            if self.local_configured and self.local_ip:
+            if self.local_configured and (self.local_ip or self.local_mac):
+                # With a MAC the controller finds the current IP on connect.
                 await controller.enable_local(
                     self.local_ip,
                     self.hp_type,
                     port=self.local_port,
                     module_id=self.module_id,
+                    mac=self.local_mac,
                 )
             await controller.connect()
             self.controller = controller
+            self.update_local_ip(controller.local_host)
 
         if refresh:
             await self.controller.refresh()
         return self.controller
+
+    async def resolve_local_ip(self) -> None:
+        """Find the heat pump by its MAC in case its IP has changed."""
+        if not self.local_mac:
+            return
+        host = await find_heatpump(self.local_mac, self.local_ip, port=self.local_port)
+        if host is None:
+            click.echo(f"Heat pump {self.local_mac} not found.", err=True)
+        self.update_local_ip(host)
+
+    def update_local_ip(self, host: str | None) -> None:
+        """Use the IP the heat pump was found at, saving it if it moved."""
+        if host is None or host == self.local_ip:
+            return
+        if self.local_ip is None:
+            click.echo(f"Heat pump {self.local_mac} found at {host}.", err=True)
+            self.local_ip = host
+            return
+        click.echo(f"Heat pump moved from {self.local_ip} to {host}.", err=True)
+        self.local_ip = host
+        self.save()
+
+    def capture_mac(self) -> None:
+        """Remember the heat pump MAC from the ARP table, if it is there."""
+        if self.local_ip and not self.local_mac:
+            self.local_mac = read_arp_table().get(self.local_ip)
 
     async def close(self) -> None:
         """Close the connections."""
@@ -153,9 +195,16 @@ def parse_value(value: str) -> bool | int | float:
         return float(value)
 
 
-async def _scan(timeout: float) -> list[DiscoveredHeatPump]:
-    click.echo("Searching the network for heat pumps, this may take a few seconds.")
-    found = await discover(networks=["172.16.36.0/24"], timeout=timeout)
+async def _scan(
+    timeout: float, networks: list[str] | None = None, include_routes: bool = False
+) -> list[DiscoveredHeatPump]:
+    if networks is None:
+        networks = default_networks(include_routes)
+    click.echo(
+        f"Searching {', '.join(networks) or 'the ARP table'} for heat pumps, "
+        "this may take a few seconds."
+    )
+    found = await discover(networks=networks, timeout=timeout)
     for i, pump in enumerate(found, 1):
         detail = (
             f"mapping {pump.mapping}, hp_type {pump.hp_type}"
@@ -187,8 +236,22 @@ def config(state: AppState) -> None:
     state.local_configured = click.confirm("Configure local access?", default=True)
     if state.local_configured:
         state.local_ip = None
+        state.local_mac = None
         if click.confirm("Search the network for the heat pump?", default=True):
-            found = state.run(_scan(1.0))
+            extra = click.prompt(
+                "Other networks/VLANs to search, comma separated e.g. "
+                "192.168.20.0/24 (blank for only the local networks)",
+                default="",
+                show_default=False,
+            )
+            networks = default_networks() + [
+                n.strip() for n in extra.split(",") if n.strip()
+            ]
+            try:
+                found = state.run(_scan(1.0, networks))
+            except ValueError as ex:
+                click.echo(f"Invalid network: {ex}")
+                found = []
             if found:
                 choice = click.prompt(
                     "Select heat pump (0 to enter manually)",
@@ -197,9 +260,14 @@ def config(state: AppState) -> None:
                 )
                 if choice:
                     state.local_ip = found[choice - 1].host
+                    state.local_mac = found[choice - 1].mac
                     state.hp_type = found[choice - 1].mapping
         if state.local_ip is None:
-            state.local_ip = click.prompt("Heat pump IP address")
+            address = click.prompt("Heat pump IP or MAC address").strip()
+            if is_mac(address):
+                state.local_mac = normalize_mac(address)
+            else:
+                state.local_ip = address
 
         if not state.api_configured and state.hp_type is None:
             choice = click.prompt(
@@ -219,6 +287,17 @@ def config(state: AppState) -> None:
             f"Found {device_id}: {info.get('unit_name')} "
             f"({info.get('controller')}, data from {info.get('data_source')})"
         )
+    if state.local_configured:
+        state.capture_mac()
+        if state.local_mac:
+            click.echo(
+                f"Heat pump MAC {state.local_mac}, used to find it if its IP changes."
+            )
+        else:
+            click.echo(
+                "Heat pump MAC not known (it is on another VLAN/subnet), "
+                "give it a fixed IP so it can always be found."
+            )
 
     if click.confirm("Save the configuration?", default=True):
         state.save()
@@ -227,10 +306,24 @@ def config(state: AppState) -> None:
 
 @click.command()
 @click.option("--timeout", default=1.0, show_default=True, help="Connect timeout.")
+@click.option(
+    "-n",
+    "--network",
+    "networks",
+    multiple=True,
+    help="Network to sweep e.g. 192.168.20.0/24, repeat for more. "
+    "Default every local interface.",
+)
+@click.option("--routes", is_flag=True, help="Also sweep networks with a static route.")
 @pass_state
-def scan(state: AppState, timeout: float) -> None:
-    """Search the local network for heat pumps."""
-    state.run(_scan(timeout))
+def scan(
+    state: AppState, timeout: float, networks: tuple[str, ...], routes: bool
+) -> None:
+    """Search the local networks (VLANs) for heat pumps."""
+    try:
+        state.run(_scan(timeout, list(networks) or None, routes))
+    except ValueError as ex:
+        raise click.BadParameter(str(ex), param_hint="--network") from ex
 
 
 @click.command()
@@ -309,8 +402,11 @@ def compare(state: AppState, device: str | None) -> None:
     """Compare local registers with the web API, to check the mapping."""
     if not (state.api_configured or state.local_configured):
         state.load()
-    if not (state.api_configured and state.local_configured and state.local_ip):
+    if not (state.api_configured and state.local_configured):
         raise click.UsageError("Both API and local need to be configured.")
+    state.run(state.resolve_local_ip())
+    if not state.local_ip:
+        raise click.UsageError("The heat pump IP is not known.")
     if state.password is None:
         state.password = click.prompt(f"Password for {state.username}", hide_input=True)
 

@@ -27,6 +27,7 @@ from masterthermconnect.exceptions import (
     MasterthermError,
     MasterthermPumpError,
 )
+from masterthermconnect.discovery import find_heatpump, normalize_mac
 from masterthermconnect.modbus import MasterthermModbus
 from masterthermconnect.modbusmap import (
     CONTROLLER_MAP,
@@ -63,6 +64,7 @@ class MasterthermController:
         local_module_id: str | None = None,
         local_unit_ids: list[int] | None = None,
         prefer_local: bool = True,
+        local_mac: str | None = None,
     ) -> None:
         """Initialize the MasterthermController.
 
@@ -87,6 +89,10 @@ class MasterthermController:
                 this is used as the device module id, default "local"
             local_unit_ids: The unit (Modbus slave) ids, local only, default [1]
             prefer_local: Use local for data when both are available.
+            local_mac: MAC address of the heat pump, its IP is looked up on
+                each connect so it is found if the IP changes. Only works on
+                a directly attached network (same VLAN), local_host is then
+                optional.
 
         Raises:
             MasterthermUnsupportedVersion: API Version is not supported.
@@ -99,6 +105,8 @@ class MasterthermController:
         self.__local_type_fixed = False
         self.__local_module_id: str | None = None
         self.__local_unit_ids: list[int] = [DEFAULT_UNIT_ID]
+        self.__local_mac: str | None = None
+        self.__local_settings: tuple[str | None, int] = (None, DEFAULT_PORT)
         self.__prefer_local = prefer_local
         self.__connected = False
 
@@ -117,9 +125,14 @@ class MasterthermController:
                 username, password, session, api_version=api_version
             )
 
-        if local_host:
+        if local_host or local_mac:
             self.__set_local(
-                local_host, local_type, local_port, local_module_id, local_unit_ids
+                local_host,
+                local_type,
+                local_port,
+                local_module_id,
+                local_unit_ids,
+                local_mac,
             )
 
         # The device structure is held as a dictionary with the following format:
@@ -142,15 +155,21 @@ class MasterthermController:
     # ------------------------------------------------------------ configuration
     def __set_local(
         self,
-        host: str,
+        host: str | None,
         hp_type: str | None,
         port: int,
         module_id: str | None,
         unit_ids: list[int] | None,
+        mac: str | None = None,
     ) -> None:
+        if not (host or mac):
+            raise ValueError("Provide the heat pump host or MAC address.")
         if self.__modbus:
             self.__modbus.close()
-        self.__modbus = MasterthermModbus(host, hp_type, port=port)
+        # With only a MAC the Modbus client is made once the IP is found.
+        self.__modbus = MasterthermModbus(host, hp_type, port=port) if host else None
+        self.__local_mac = normalize_mac(mac) if mac else None
+        self.__local_settings = (hp_type, port)
         self.__local_type_fixed = hp_type is not None
         self.__local_module_id = module_id
         self.__local_unit_ids = unit_ids or [DEFAULT_UNIT_ID]
@@ -174,30 +193,34 @@ class MasterthermController:
 
     async def enable_local(
         self,
-        host: str,
+        host: str | None = None,
         hp_type: str | None = None,
         port: int = DEFAULT_PORT,
         module_id: str | None = None,
         unit_ids: list[int] | None = None,
+        mac: str | None = None,
     ) -> bool:
         """Enable local Modbus access, call connect after.
 
         The heat pump should have a fixed IP, e.g. a DHCP reservation.
 
         Args:
-            host: The heat pump IP address
+            host: The heat pump IP address, optional if mac is given
             hp_type: "pco5_0" (before 2022), "uPC_0" (after 2022), or the
                 mapping "mt_0"/"mt_1". Default is from the web API or "mt_0".
             port: The Modbus TCP port
             module_id: The web API module this heat pump is, only needed if
                 the account has more than one module. Local only it is the id.
             unit_ids: Unit (Modbus slave) ids for local only, default [1]
+            mac: The heat pump MAC address, the IP is looked up from it on
+                each connect, see discovery.find_heatpump. Only works on a
+                directly attached network (same VLAN as this host).
 
         Raises:
-            ValueError: Heat pump type is not supported.
+            ValueError: Heat pump type is not supported, or no host or mac.
 
         """
-        self.__set_local(host, hp_type, port, module_id, unit_ids)
+        self.__set_local(host, hp_type, port, module_id, unit_ids, mac)
         return True
 
     # Original name for enable_local
@@ -211,7 +234,31 @@ class MasterthermController:
     @property
     def local_enabled(self) -> bool:
         """Return True if local Modbus is configured."""
-        return self.__modbus is not None
+        return self.__modbus is not None or self.__local_mac is not None
+
+    @property
+    def local_host(self) -> str | None:
+        """Return the heat pump IP in use, None if not known yet."""
+        return self.__modbus.host if self.__modbus else None
+
+    async def __resolve_local_mac(self) -> None:
+        """Find the heat pump IP from its MAC, update the client if it moved."""
+        if self.__local_mac is None:
+            return
+        current = self.__modbus.host if self.__modbus else None
+        hp_type, port = self.__local_settings
+        host = await find_heatpump(self.__local_mac, current, port=port)
+        if host is None:
+            _LOGGER.warning("Heat pump %s not found on the network", self.__local_mac)
+            return
+        if host == current:
+            return
+        _LOGGER.info("Heat pump %s is at %s", self.__local_mac, host)
+        modbus = MasterthermModbus(host, hp_type, port=port)
+        if self.__modbus:
+            modbus.set_mapping(self.__modbus.mapping)  # Keep a learned mapping.
+            self.__modbus.close()
+        self.__modbus = modbus
 
     def close(self) -> None:
         """Close the local connection, the aiohttp session is owned by the caller."""
@@ -476,7 +523,12 @@ class MasterthermController:
             MasterthermServerTimeoutError: Server Timed Out more than once.
 
         """
+        await self.__resolve_local_mac()
         if self.__api is None and self.__modbus is None:
+            if self.__local_mac:
+                raise MasterthermConnectionError(
+                    "modbus", f"Heat pump {self.__local_mac} not found."
+                )
             raise MasterthermConnectionError("-1", "No API or local configured.")
 
         reload = not self.__devices or reload_modules
@@ -604,6 +656,8 @@ class MasterthermController:
             info.setdefault("controller", regulation)
             info.setdefault("exp", exp)
             info["local_host"] = self.__modbus.host
+            if self.__local_mac:
+                info["local_mac"] = self.__local_mac
 
         # Without the API we can tell if cooling is possible from the hp type.
         if "cooling" not in info and "I_14" in registers:
@@ -795,6 +849,7 @@ class MasterthermController:
                     "place",
                     "notes",
                     "local_host",
+                    "local_mac",
                 ):
                     if key in info:
                         info[key] = "REDACTED"

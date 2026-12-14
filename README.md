@@ -57,15 +57,35 @@ Notes:
 
 1. The ARP table is checked for Carel MAC addresses (`00:0A:5C`, the controller
    maker). This is fast and passive, and works on Linux only.
-2. The local /24 is swept for open Modbus port 502. Networks larger than 1024
-   addresses are skipped.
+2. The network of every local interface (so each VLAN the host has an address
+   on) is swept for open Modbus port 502. Networks larger than 1024 addresses
+   are reduced to the /24 holding the local address; loopback, link-local and
+   docker/VM bridges are skipped. VLANs only reached through a router can't be
+   found automatically: pass them with `networks=[...]` (CLI `--network`), or
+   use `include_routes=True` (CLI `--routes`) to also sweep networks that have
+   a static route. Carel MAC matching only works on directly attached VLANs,
+   and the firewall must allow port 502 between VLANs.
 3. Each candidate is confirmed by reading the heat pump type register `I_14`.
+
+Each result has the heat pump MAC (`pump.mac`) when it is on a directly
+attached network; behind a router only the router MAC is visible so it is
+`None`. Save the MAC and use `find_heatpump(mac, last_ip)` to get the current
+IP if it may have changed, it checks the ARP table first and only sweeps if
+needed. The CLI saves it in the config (`mac` under `[LOCAL]`) and finds the
+heat pump again automatically. A DHCP reservation is still the most reliable.
+
+To connect by MAC give `local_mac` (or `enable_local(mac=...)`), the IP is then
+optional and looked up on every `connect()`, so a reconnect follows an IP
+change. `controller.local_host` is the IP in use. In the CLI `config` accepts a
+MAC instead of an IP, or set `mac` under `[LOCAL]` and leave `local_ip` blank.
+This only works when the heat pump is on the same VLAN as this host.
 
 ## CLI
 
 ```
 python -m masterthermconnect config          # set up web and/or local, offers a network scan
-python -m masterthermconnect scan            # find heat pumps
+python -m masterthermconnect scan            # find heat pumps on the local VLANs
+python -m masterthermconnect scan -n 192.168.20.0/24 -n 192.168.30.0/24  # routed VLANs
 python -m masterthermconnect devices
 python -m masterthermconnect data heating_circuits.hc0
 python -m masterthermconnect registers A_3 I_14

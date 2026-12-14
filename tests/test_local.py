@@ -184,3 +184,91 @@ def test_requires_all_api_details() -> None:
     """Username without password/session is an error."""
     with pytest.raises(ValueError):
         MasterthermController("user")
+
+
+PUMP_MAC = "00:0a:5c:12:34:56"
+
+
+def fake_network(
+    monkeypatch: pytest.MonkeyPatch, registers: dict[str, str], hosts: list[str | None]
+) -> list[tuple[str, str | None]]:
+    """Find the heat pump at each of hosts in turn, Modbus is faked.
+
+    Returns the (mac, last known host) each lookup was given.
+    """
+    lookups: list[tuple[str, str | None]] = []
+
+    async def fake_find(mac: str, host: str | None = None, **_: object) -> str | None:
+        lookups.append((mac, host))
+        return hosts[min(len(lookups), len(hosts)) - 1]
+
+    def fake_modbus(
+        host: str, mapping: str | None = None, port: int = 502, **_: object
+    ) -> MasterthermModbus:
+        return MasterthermModbus(
+            host, mapping, port=port, client=FakeModbusClient(registers, "mt_0")
+        )
+
+    monkeypatch.setattr(controller_module, "find_heatpump", fake_find)
+    monkeypatch.setattr(controller_module, "MasterthermModbus", fake_modbus)
+    return lookups
+
+
+async def test_local_by_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With only a MAC the IP is looked up on connect, and again if it moves."""
+    lookups = fake_network(
+        monkeypatch, fixture_registers(), ["192.0.2.10", "192.0.2.10", "192.0.2.77"]
+    )
+    local = MasterthermController(local_mac="00-0A-5C-12-34-56")
+    assert local.local_enabled
+    assert local.local_host is None
+
+    await local.connect()
+    await local.refresh()
+    assert local.local_host == "192.0.2.10"
+    info = local.get_device_info("local", "1")
+    assert info["data_source"] == "local"
+    assert (info["local_host"], info["local_mac"]) == ("192.0.2.10", PUMP_MAC)
+
+    diag: dict[str, Any] = local.get_diagnostics_data()
+    assert next(iter(diag.values()))["info"]["local_mac"] == "REDACTED"
+
+    # Same IP on reconnect, the client is kept.
+    modbus = get_modbus(local)
+    await local.connect()
+    assert get_modbus(local) is modbus
+
+    # Moved, a new client at the new IP with the learned mapping.
+    modbus.set_mapping("mt_1")
+    await local.connect()
+    assert local.local_host == "192.0.2.77"
+    assert get_modbus(local).mapping == "mt_1"
+    assert lookups == [
+        (PUMP_MAC, None),
+        (PUMP_MAC, "192.0.2.10"),
+        (PUMP_MAC, "192.0.2.10"),
+    ]
+
+
+async def test_local_by_mac_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Local only with an unknown MAC can't connect, with an IP it is kept."""
+    fake_network(monkeypatch, fixture_registers(), [None])
+    local = MasterthermController(local_mac=PUMP_MAC)
+    with pytest.raises(MasterthermConnectionError) as err:
+        await local.connect()
+    assert PUMP_MAC in str(err.value.message)
+
+    local = MasterthermController(local_host="192.0.2.10", local_mac=PUMP_MAC)
+    await local.connect()
+    assert local.local_host == "192.0.2.10"
+
+
+async def test_enable_local_by_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    """enable_local takes a MAC, a host or MAC is needed."""
+    fake_network(monkeypatch, fixture_registers(), ["192.0.2.10"])
+    controller = MasterthermController()
+    with pytest.raises(ValueError):
+        await controller.enable_local()
+    await controller.enable_local(mac=PUMP_MAC)
+    await controller.connect()
+    assert controller.local_host == "192.0.2.10"
